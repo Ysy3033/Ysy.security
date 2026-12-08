@@ -1,0 +1,9 @@
+{
+  "known_hashes": {
+    "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f": "EICAR-Test-File"
+  },
+  "dangerous_extensions": [ ".exe", ".dll", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msi", ".hta", ".cpl", ".reg" ],
+  "skip_dirs": [ "WinSxS", "DriverStore", "Installer", "Package Cache" ],
+  "allow_paths": [],
+  "max_file_mb": 200
+}

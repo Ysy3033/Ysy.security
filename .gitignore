@@ -1,0 +1,19 @@
+# logs e quarentena são gerados em tempo de execução
+logs/*
+quarantine/*
+!logs/.gitkeep
+!quarantine/.gitkeep
+
+# estado local do app
+config.json
+
+# lixo de sistema
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
+*.bak.ps1
+
+# screenshots de teste
+docs/t-*.png
+docs/raw-*.png
