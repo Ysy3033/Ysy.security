@@ -6,6 +6,7 @@
 #  nada é marcado por um padrão só. Sinais somam, contexto desconta
 #  e um sinal isolado nunca passa de "baixo".
 # =========================================================
+param([string]$Path)
 $ErrorActionPreference = 'Continue'
 $AppRoot       = Split-Path -Parent $MyInvocation.MyCommand.Path
 $QuarantineDir = Join-Path $AppRoot 'quarantine'
@@ -90,11 +91,17 @@ function Show-Balloon([string]$title, [string]$text, [string]$level) {
 }
 
 $u = $env:USERPROFILE
+$SingleFile = ''
 $targets = @("$u\Desktop", "$u\Downloads", $env:TEMP,
              "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup",
-             "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup") |
-           Where-Object { $_ -and (Test-Path $_) }
-$targets = @($targets | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\') } | Select-Object -Unique)
+             "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup")
+if ($Path -and (Test-Path -LiteralPath $Path)) {
+  $full = [System.IO.Path]::GetFullPath((Get-Item -LiteralPath $Path).FullName)
+  if (Test-Path -LiteralPath $full -PathType Leaf) { $SingleFile = $full; $targets = @((Split-Path $full -Parent)) }
+  else { $targets = @($full) }
+}
+$targets = @($targets | Where-Object { $_ -and (Test-Path $_) } |
+             ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\') } | Select-Object -Unique)
 
 Write-Log 'verificação agendada iniciada'
 $count   = 0
@@ -112,6 +119,7 @@ foreach ($t in $targets) {
     $files = @()
     try { $files = @($di.EnumerateFiles()) } catch { $files = @() }
     foreach ($f in $files) {
+      if ($SingleFile -and $f.FullName -ne $SingleFile) { continue }
       if ($f.Length -gt $maxBytes) { continue }
       if ($f.FullName -match $skipRx) { continue }
       if ($f.FullName.StartsWith($AppRoot, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
@@ -182,15 +190,31 @@ foreach ($proc in $procs) {
       Write-Log ('processo malicioso em execução: {0} [{1}]' -f $proc.Path, $hashes[$ph])
       continue
     }
-    if ($proc.Path -match '\\AppData\\Local\\Temp\\|\\Downloads\\') {
-      $v = Get-YsyVerdict -Path $proc.Path -Name $proc.Name -Kind 'process'
-      if ($v.Severity -ne 'safe') {
-        $threats++
-        if ($sevRank[$v.Severity] -gt $maxRank) { $maxRank = $sevRank[$v.Severity]; $maxSev = $v.Severity }
-        Write-Log ('processo suspeito: {0} [{1}] sev={2} — {3}' -f $proc.Path, $v.Label, $v.Severity, $v.Reasons)
-      }
+    $ext = ''
+    try { $ext = [System.IO.Path]::GetExtension($proc.Path).ToLower() } catch {}
+    $sigStatus = ''
+    if ($ext -match '^\.(exe|dll|sys|scr|ocx)$') {
+      try { $sigStatus = [string](Get-AuthenticodeSignature -LiteralPath $proc.Path -ErrorAction Stop).Status } catch { $sigStatus = '' }
+    }
+    $v = Get-YsyVerdict -Path $proc.Path -Name $proc.Name -Kind 'process' -SignatureStatus $sigStatus
+    if ($v.Severity -in @('high', 'critical')) {
+      $threats++
+      if ($sevRank[$v.Severity] -gt $maxRank) { $maxRank = $sevRank[$v.Severity]; $maxSev = $v.Severity }
+      Write-Log ('processo suspeito: {0} [{1}] sev={2} — {3}' -f $proc.Path, $v.Label, $v.Severity, $v.Reasons)
     }
   } catch {}
+}
+
+# rootkits e setor de boot
+$rkModule = Join-Path $AppRoot 'Ysy.Rootkit.ps1'
+if (Test-Path $rkModule) {
+  . $rkModule
+  foreach ($r in @(Invoke-YsyRootkitCheck -StateDir (Join-Path $env:LOCALAPPDATA 'Ysy'))) {
+    if ($r.Severity -eq 'info') { Write-Log ('deep: ' + $r.Detail); continue }
+    $threats++
+    if ($sevRank[$r.Severity] -gt $maxRank) { $maxRank = $sevRank[$r.Severity]; $maxSev = $r.Severity }
+    Write-Log ('deep: {0} [{1}] sev={2} — {3}' -f $r.Path, $r.Kind, $r.Severity, $r.Detail)
+  }
 }
 
 $summary = 'verificação agendada concluída: {0} arquivos, {1} ameaças, risco máximo {2}' -f $count, $threats, $maxSev

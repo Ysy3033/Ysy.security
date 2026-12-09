@@ -10,6 +10,20 @@ com um cartão discreto no mesmo idioma visual do painel.
 
 ---
 
+## Novidades da v1.5
+
+- Tempo real com watcher nativo (evento em milissegundos, sem polling de 3 s).
+- Autoproteção: um watchdog religa o guard se ele for morto sem pedir.
+- Persistência vigiada: Run/RunOnce e tarefas agendadas novas viram achado.
+- Rootkits e setor de boot (`Ysy.Rootkit.ps1`): processos ocultos, drivers suspeitos e
+  hash do MBR/VBR com baseline.
+- Assinaturas por `signatures.d\*.json` e por `signature_urls` (cache de 24 h).
+- Menu de contexto "Escanear com Ysy" em arquivos e pastas.
+- Senha opcional para restaurar/excluir a quarentena.
+- `Ysy.Driver\`: minifiltro de execução **opcional** — o app protege sem ele.
+
+---
+
 ## Por que existe
 
 Antivírus de vitrine costuma fazer uma coisa só: casar um padrão e gritar "trojan".
@@ -148,6 +162,9 @@ Edite `signatures.json` e coloque o caminho em `allow_paths`. Aceita curinga:
 |---|---|
 | `Ysy.Security.ps1` | a interface (WPF) e o motor de varredura |
 | `Ysy.Detect.ps1` | o motor de veredito — compartilhado |
+| `Ysy.Rootkit.ps1` | verificação profunda: rootkits, drivers e setor de boot |
+| `Ysy.Watchdog.ps1` | autoproteção: religa o guard se ele for morto |
+| `Ysy.Driver\` | minifiltro de execução **opcional** (exige testsigning) |
 | `Ysy.Scan.ps1` | verificação sem interface, para o Agendador de Tarefas |
 | `signatures.json` | hashes conhecidos, pastas ignoradas, lista de exceções |
 | `Iniciar Ysy.security.vbs` | launcher sem console |
@@ -161,13 +178,13 @@ Edite `signatures.json` e coloque o caminho em `allow_paths`. Aceita curinga:
 
 ## Limites conhecidos
 
-- **Não é um antivírus de verdade.** Não tem driver, não intercepta I/O, não tem base de
-  assinaturas atualizada. É heurística sobre conteúdo e contexto.
-- **Não substitui o Microsoft Defender.** Rode os dois.
+- **É heurística sobre conteúdo e contexto**, não um banco de assinaturas da Microsoft.
+- **O driver é opcional.** O app protege sem ele; o minifiltro em `Ysy.Driver\` só bloqueia
+  execução depois de compilado, assinado e com `testsigning` (veja `Ysy.Driver\LEIA-ME.md`).
 - Os scripts são PowerShell sem assinatura de código; alguns antivírus de terceiros reclamam
   de qualquer `.ps1` que leia o disco.
 - A varredura completa lê hash de cada arquivo — num disco cheio ela demora.
-- A proteção em tempo real é polling de 3 segundos, não um driver de filtro.
+- O cliente do filtro decide por veredito: sem ele rodando, o driver não bloqueia nada.
 
 ---
 

@@ -17,3 +17,8 @@ desktop.ini
 # screenshots de teste
 docs/t-*.png
 docs/raw-*.png
+
+# build do driver e log do cliente
+Ysy.Driver/x64/
+Ysy.Driver/filter.log
+

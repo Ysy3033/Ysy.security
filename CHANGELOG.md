@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.5
+
+**Proteção**
+
+- Tempo real com watcher nativo (C# interno): evento em milissegundos em vez do tique de 3 s; caminho longo normalizado e reserva por varredura curta se o watcher não subir.
+- Autoproteção: watchdog escondido religa o guard se ele morrer sem pedir.
+- Persistência vigiada: baseline de Run/RunOnce e tarefas agendadas; item novo vira achado.
+- Todos os processos passam por hash; os sem assinatura passam pelo veredito.
+- Menu de contexto "Escanear com Ysy" em arquivos e pastas (`Ysy.Scan.ps1 -Path`).
+- Assinaturas: `signatures.d\*.json` é mesclado no boot; `signature_urls` baixa listas
+  remotas (cache de 24 h, TLS 1.2).
+- Senha opcional para restaurar ou excluir a quarentena.
+- A proteção em tempo real religa no boot conforme a última escolha.
+- `Ysy.Rootkit.ps1`: processos ocultos (.NET × WMI), drivers sem arquivo / fora do system32 /
+  sem assinatura, serviços apontando para pasta de usuário e hash do setor de boot com baseline.
+- `Ysy.Driver\`: minifiltro de execução (`YsyFilter.c`), cliente PowerShell e instalador.
+
+**Limites**
+
+- O Centro de Segurança do Windows só aceita produto registrado por serviço assinado; o registro é negado e fica no log.
+
 ## v1.4
 
 **Notificações**

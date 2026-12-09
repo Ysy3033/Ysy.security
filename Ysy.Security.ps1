@@ -1,7 +1,7 @@
 ﻿# =========================================================
 #  Ysy.security - minimal endpoint guard
 #  WPF + PowerShell 5.1 · UI minimalista, preto e branco
-#  v1.4 · boot animado · notificações com selo de escudo
+#  v1.5 · watcher nativo · autoproteção · persistência · menu de contexto
 #  · motor de veredito por pontuação (Ysy.Detect.ps1) · launcher sem console
 # =========================================================
 $script:BootClock = [System.Diagnostics.Stopwatch]::StartNew()
@@ -40,6 +40,8 @@ $script:ConfigPath = Join-Path $AppRoot 'config.json'
 if (Test-Path $script:ConfigPath) { $script:Config = Get-Content $script:ConfigPath -Raw | ConvertFrom-Json } else { $script:Config = [pscustomobject]@{ extra_folders = @(); particles = $true } }
 if (-not $script:Config.PSObject.Properties['extra_folders']) { $script:Config | Add-Member -NotePropertyName extra_folders -NotePropertyValue @() -Force }
 if (-not $script:Config.PSObject.Properties['particles']) { $script:Config | Add-Member -NotePropertyName particles -NotePropertyValue $true -Force }
+if (-not $script:Config.PSObject.Properties['quarantine_password_sha256']) { $script:Config | Add-Member -NotePropertyName quarantine_password_sha256 -NotePropertyValue '' -Force }
+if (-not $script:Config.PSObject.Properties['protect_running']) { $script:Config | Add-Member -NotePropertyName protect_running -NotePropertyValue $true -Force }
 if (-not $script:Config.extra_folders) { $script:Config.extra_folders = @() }
 function Save-Config { $script:Config | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 $script:ConfigPath }
 
@@ -56,6 +58,154 @@ function Write-YsyLog([string]$text) {
   $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $text
   Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8
   $script:UiQueue.Enqueue(@{ Kind = 'Log'; Text = $line })
+}
+
+# ------------------------------------------------------------------ proteção
+# pasta de estado fora do app: o watchdog e o "parar de propósito" ficam aqui
+# para que matar o Ysy não apague a própria testemunha.
+$script:StateDir     = Join-Path $env:LOCALAPPDATA 'Ysy'
+if (-not (Test-Path $script:StateDir)) { New-Item -ItemType Directory -Force $script:StateDir | Out-Null }
+$script:GuardPidFile = Join-Path $script:StateDir 'guard.pid'
+$script:WatchPidFile = Join-Path $script:StateDir 'watchdog.pid'
+$script:WatchStop    = Join-Path $script:StateDir 'watchdog.stop'
+
+function Install-YsyContextMenu {
+  try {
+    # via API do Registro: o provider do PowerShell trata o "*" do caminho como curinga
+    $scan = Join-Path $script:AppRoot 'Ysy.Scan.ps1'
+    $cmd  = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Path "%1"' -f $scan
+    $icon = Join-Path $script:AppRoot 'ysy.ico'
+    foreach ($rel in @('Software\Classes\*\shell\YsyScan', 'Software\Classes\Directory\shell\YsyScan')) {
+      $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($rel)
+      if (-not $k) { continue }
+      $k.SetValue('', 'Escanear com Ysy')
+      $k.SetValue('Icon', $icon)
+      $c = $k.CreateSubKey('command')
+      if ($c) { $c.SetValue('', $cmd); $c.Close() }
+      $k.Close()
+    }
+    Write-YsyLog 'menu de contexto instalado (Escanear com Ysy)'
+  } catch { Write-YsyLog ('menu de contexto: ' + $_.Exception.Message) }
+}
+
+function Start-YsyWatchdog {
+  try {
+    Set-Content -Encoding ASCII $script:GuardPidFile ([string]$PID)
+    $running = $false
+    if (Test-Path $script:WatchPidFile) {
+      $old = 0
+      try { $old = [int]((Get-Content $script:WatchPidFile -Raw).Trim()) } catch {}
+      if ($old -gt 0 -and (Get-Process -Id $old -ErrorAction SilentlyContinue)) { $running = $true }
+    }
+    if ($running) { return }
+    Remove-Item $script:WatchStop -Force -ErrorAction SilentlyContinue
+    $wd = Join-Path $script:AppRoot 'Ysy.Watchdog.ps1'
+    if (-not (Test-Path $wd)) { return }
+    $launcher = Join-Path $script:AppRoot 'Iniciar Ysy.security.vbs'
+    $wdArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+                '-File', ('"{0}"' -f $wd), '-Launcher', ('"{0}"' -f $launcher))
+    $p = Start-Process powershell.exe -ArgumentList $wdArgs -WindowStyle Hidden -PassThru
+    Set-Content -Encoding ASCII $script:WatchPidFile ([string]$p.Id)
+    Write-YsyLog ('autoproteção ativa (watchdog ' + $p.Id + ')')
+  } catch { Write-YsyLog ('watchdog: ' + $_.Exception.Message) }
+}
+
+function Stop-YsyWatchdog {
+  try { New-Item -ItemType File -Force $script:WatchStop | Out-Null } catch {}
+  try {
+    if (Test-Path $script:WatchPidFile) {
+      $w = [int]((Get-Content $script:WatchPidFile -Raw).Trim())
+      Stop-Process -Id $w -Force -ErrorAction SilentlyContinue
+    }
+  } catch {}
+}
+
+function Update-YsySignatures {
+  try {
+    $sigPath = Join-Path $script:AppRoot 'signatures.json'
+    $drop    = Join-Path $script:AppRoot 'signatures.d'
+    if (-not (Test-Path $drop)) { New-Item -ItemType Directory -Force $drop | Out-Null }
+    $sig = Get-Content $sigPath -Raw | ConvertFrom-Json
+    $known = @{}
+    foreach ($p in $sig.known_hashes.PSObject.Properties) { $known[$p.Name.ToLower()] = $p.Value }
+    $added = 0
+
+    # listas locais: signatures.d\*.json
+    foreach ($f in @(Get-ChildItem $drop -Filter '*.json' -ErrorAction SilentlyContinue)) {
+      try {
+        $extra = Get-Content $f.FullName -Raw | ConvertFrom-Json
+        foreach ($p in $extra.PSObject.Properties) {
+          $k = $p.Name.ToLower()
+          if (-not $known.ContainsKey($k)) { $known[$k] = [string]$p.Value; $added++ }
+        }
+      } catch { Write-YsyLog ('lista de assinaturas inválida: ' + $f.Name) }
+    }
+
+    # lista remota: baixa no máximo uma vez por dia e fica em cache
+    $urls = @()
+    try { if ($sig.signature_urls) { $urls = @($sig.signature_urls) } } catch {}
+    $cachePath = Join-Path $script:StateDir 'sig-remote.json'
+    $cacheAge = 99
+    if (Test-Path $cachePath) { $cacheAge = ((Get-Date) - (Get-Item $cachePath).LastWriteTime).TotalHours }
+    if ($urls.Count -gt 0 -and $cacheAge -ge 24) {
+      [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+      $remote = @{}
+      foreach ($u in $urls) {
+        try {
+          $txt = (Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 15).Content
+          $j = $txt | ConvertFrom-Json
+          foreach ($p in $j.PSObject.Properties) { $remote[$p.Name.ToLower()] = [string]$p.Value }
+        } catch { Write-YsyLog ('assinaturas: falha ao baixar ' + $u) }
+      }
+      if ($remote.Count -gt 0) { $remote | ConvertTo-Json | Set-Content -Encoding UTF8 $cachePath }
+    }
+    if (Test-Path $cachePath) {
+      try {
+        $j = Get-Content $cachePath -Raw | ConvertFrom-Json
+        foreach ($p in $j.PSObject.Properties) {
+          $k = $p.Name.ToLower()
+          if (-not $known.ContainsKey($k)) { $known[$k] = [string]$p.Value; $added++ }
+        }
+      } catch {}
+    }
+
+    if ($added -gt 0) {
+      $ordered = [ordered]@{}
+      foreach ($k in ($known.Keys | Sort-Object)) { $ordered[$k] = $known[$k] }
+      $sig.known_hashes = [pscustomobject]$ordered
+      $sig | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 $sigPath
+      Write-YsyLog ("assinaturas atualizadas: +$added hashes")
+    }
+  } catch { Write-YsyLog ('assinaturas: ' + $_.Exception.Message) }
+}
+
+function Register-YsySecurityCenter {
+  # o Centro de Segurança só aceita produto registrado por serviço assinado.
+  # tentativa best-effort; se negar, fica no log e o Ysy segue funcionando.
+  try {
+    $existing = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop)
+    if ($existing | Where-Object { $_.displayName -match 'Ysy' }) { return }
+    $null = New-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -Property @{
+      displayName = 'Ysy.security'
+      productState = 0x60110
+      pathToSignedProductExe = (Join-Path $script:AppRoot 'Ysy.Security.ps1')
+      timestamp = [string](Get-Date -Format 's')
+    } -ErrorAction Stop
+    Write-YsyLog 'registrado no Centro de Segurança do Windows'
+  } catch { Write-YsyLog 'Centro de Segurança: registro negado (exige produto assinado)' }
+}
+
+function Confirm-QuarantineAction {
+  $expected = [string]$script:Config.quarantine_password_sha256
+  if (-not $expected) { return $true }
+  try {
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    $pwd = [Microsoft.VisualBasic.Interaction]::InputBox('Senha da quarentena:', 'Ysy.security', '')
+    if (-not $pwd) { return $false }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $digest = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($pwd)) | ForEach-Object { $_.ToString('x2') })
+    return ($digest -eq $expected.ToLower())
+  } catch { return $false }
 }
 
 # ------------------------------------------------------------------ XAML
@@ -101,19 +251,26 @@ function Write-YsyLog([string]$text) {
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border Background="Transparent">
+            <Grid Background="Transparent">
+              <Border x:Name="hb" Background="#101010" CornerRadius="10" Margin="0,2" Opacity="0"/>
               <ContentPresenter x:Name="c" Margin="16,0,0,0" VerticalAlignment="Center">
                 <ContentPresenter.RenderTransform><TranslateTransform/></ContentPresenter.RenderTransform>
               </ContentPresenter>
-            </Border>
+            </Grid>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
                 <Setter Property="Foreground" Value="#FFFFFF"/>
                 <Trigger.EnterActions><BeginStoryboard><Storyboard>
-                  <DoubleAnimation Storyboard.TargetName="c" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)" To="5" Duration="0:0:0.18"/>
+                  <DoubleAnimation Storyboard.TargetName="hb" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.18"/>
+                  <DoubleAnimation Storyboard.TargetName="c" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)" To="5" Duration="0:0:0.22">
+                    <DoubleAnimation.EasingFunction><QuinticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                  </DoubleAnimation>
                 </Storyboard></BeginStoryboard></Trigger.EnterActions>
                 <Trigger.ExitActions><BeginStoryboard><Storyboard>
-                  <DoubleAnimation Storyboard.TargetName="c" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)" To="0" Duration="0:0:0.25"/>
+                  <DoubleAnimation Storyboard.TargetName="hb" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.25"/>
+                  <DoubleAnimation Storyboard.TargetName="c" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)" To="0" Duration="0:0:0.28">
+                    <DoubleAnimation.EasingFunction><QuinticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                  </DoubleAnimation>
                 </Storyboard></BeginStoryboard></Trigger.ExitActions>
               </Trigger>
             </ControlTemplate.Triggers>
@@ -370,7 +527,14 @@ function Write-YsyLog([string]$text) {
         </Ellipse>
       </Canvas>
 
-      <Border Grid.Column="0" BorderBrush="#181818" BorderThickness="0,0,1,0"/>
+      <Border Grid.Column="0" BorderBrush="#181818" BorderThickness="0,0,1,0">
+        <Border.Background>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+            <GradientStop Color="#070707" Offset="0"/>
+            <GradientStop Color="#000000" Offset="1"/>
+          </LinearGradientBrush>
+        </Border.Background>
+      </Border>
 
       <Grid x:Name="Side" Grid.Column="0" Margin="18,30,18,22" Opacity="0">
         <Grid.RenderTransform><TranslateTransform/></Grid.RenderTransform>
@@ -381,32 +545,90 @@ function Write-YsyLog([string]$text) {
         </Grid.RowDefinitions>
         <StackPanel>
           <StackPanel Orientation="Horizontal" Margin="8,0,0,34">
-            <Image x:Name="SideLogo" Width="34" Height="34" RenderOptions.BitmapScalingMode="HighQuality"/>
-            <TextBlock Margin="10,0,0,0" VerticalAlignment="Center" FontSize="17" FontWeight="Bold">
-              <Run Text="Ysy" Foreground="#FFFFFF"/><Run Text=".security" Foreground="#6E6E6E"/>
-            </TextBlock>
+            <Image x:Name="SideLogo" Width="34" Height="34" RenderOptions.BitmapScalingMode="HighQuality">
+              <Image.Effect><DropShadowEffect Color="#FFFFFF" BlurRadius="14" ShadowDepth="0" Opacity="0.18"/></Image.Effect>
+            </Image>
+            <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
+              <TextBlock FontSize="17" FontWeight="Bold">
+                <Run Text="Ysy" Foreground="#FFFFFF"/><Run Text=".security" Foreground="#6E6E6E"/>
+              </TextBlock>
+              <TextBlock Text="endpoint guard" FontSize="9" Foreground="#3A3A3A" Margin="0,1,0,0"/>
+            </StackPanel>
           </StackPanel>
           <Grid>
-            <Border x:Name="NavIndicator" Height="40" VerticalAlignment="Top" CornerRadius="10" Background="#161616">
+            <Border x:Name="NavIndicator" Height="40" VerticalAlignment="Top" CornerRadius="10" Background="#141414">
               <Border.RenderTransform><TranslateTransform/></Border.RenderTransform>
-              <Rectangle Width="3" Height="16" RadiusX="1.5" RadiusY="1.5" Fill="#FFFFFF" HorizontalAlignment="Left"/>
+              <Border.Effect><DropShadowEffect Color="#FFFFFF" BlurRadius="16" ShadowDepth="0" Opacity="0.07"/></Border.Effect>
+              <Rectangle Width="3" Height="16" RadiusX="1.5" RadiusY="1.5" HorizontalAlignment="Left">
+                <Rectangle.Fill>
+                  <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                    <GradientStop Color="#FFFFFF" Offset="0"/>
+                    <GradientStop Color="#8A8A8A" Offset="1"/>
+                  </LinearGradientBrush>
+                </Rectangle.Fill>
+              </Rectangle>
             </Border>
             <StackPanel>
-              <Button x:Name="NavHome" Content="Painel" Style="{StaticResource Nav}" Foreground="#FFFFFF"/>
-              <Button x:Name="NavProcesses" Content="Processos" Style="{StaticResource Nav}"/>
-              <Button x:Name="NavStartup" Content="Inicialização" Style="{StaticResource Nav}"/>
-              <Button x:Name="NavNetwork" Content="Rede" Style="{StaticResource Nav}"/>
-              <Button x:Name="NavCleanup" Content="Limpeza" Style="{StaticResource Nav}"/>
-              <Button x:Name="NavSystem" Content="Sistema" Style="{StaticResource Nav}"/>
-              <Button x:Name="NavSettings" Content="Ajustes" Style="{StaticResource Nav}"/>
-              <Button x:Name="NavQuarantine" Content="Quarentena" Style="{StaticResource Nav}"/>
-              <Button x:Name="NavLogs" Content="Histórico" Style="{StaticResource Nav}"/>
+              <Button x:Name="NavHome" Style="{StaticResource Nav}" Foreground="#FFFFFF">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE80F;" FontSize="13" VerticalAlignment="Center"/>
+                  <TextBlock Text="Painel" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="NavProcesses" Style="{StaticResource Nav}">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE9D9;" FontSize="13" VerticalAlignment="Center"/>
+                  <TextBlock Text="Processos" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="NavStartup" Style="{StaticResource Nav}">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE768;" FontSize="13" VerticalAlignment="Center"/>
+                  <TextBlock Text="Inicialização" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="NavNetwork" Style="{StaticResource Nav}">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE774;" FontSize="13" VerticalAlignment="Center"/>
+                  <TextBlock Text="Rede" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="NavCleanup" Style="{StaticResource Nav}">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE74D;" FontSize="13" VerticalAlignment="Center"/>
+                  <TextBlock Text="Limpeza" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="NavSystem" Style="{StaticResource Nav}">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE770;" FontSize="13" VerticalAlignment="Center"/>
+                  <TextBlock Text="Sistema" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="NavSettings" Style="{StaticResource Nav}">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE713;" FontSize="13" VerticalAlignment="Center"/>
+                  <TextBlock Text="Ajustes" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="NavQuarantine" Style="{StaticResource Nav}">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE72E;" FontSize="13" VerticalAlignment="Center"/>
+                  <TextBlock Text="Quarentena" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="NavLogs" Style="{StaticResource Nav}">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE81C;" FontSize="13" VerticalAlignment="Center"/>
+                  <TextBlock Text="Histórico" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
             </StackPanel>
           </Grid>
         </StackPanel>
         <StackPanel Grid.Row="2" Margin="16,0,0,0">
           <TextBlock x:Name="DefenderText" Text="defender: ..." FontSize="10" Foreground="#6E6E6E" TextWrapping="Wrap"/>
-          <TextBlock Text="v1.4" FontSize="10" Foreground="#444444" Margin="0,6,0,0"/>
+          <TextBlock Text="v1.5" FontSize="10" Foreground="#444444" Margin="0,6,0,0"/>
         </StackPanel>
       </Grid>
 
@@ -689,6 +911,10 @@ function Write-YsyLog([string]$text) {
                   <CheckBox x:Name="ChkRealtime" Content="Proteção em tempo real" Style="{StaticResource Switch}"/>
                   <CheckBox x:Name="ChkProcess" Content="Verificar processos ao escanear" Style="{StaticResource Switch}" IsChecked="True"/>
                   <CheckBox x:Name="ChkSchedule" Content="Verificação diária às 12:00" Style="{StaticResource Switch}"/>
+                  <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                    <PasswordBox x:Name="PwdQuarantine" Width="200" Height="28" Background="#0A0A0A" Foreground="#FFFFFF" BorderBrush="#1F1F1F" Padding="8,5" FontSize="11" VerticalAlignment="Center" ToolTip="Senha para restaurar ou excluir itens da quarentena (vazio remove a senha)"/>
+                    <Button x:Name="BtnSavePassword" Content="Senha da quarentena" Style="{StaticResource Ghost}" Margin="10,0,0,0"/>
+                  </StackPanel>
                 </StackPanel>
               </Border>
               <Border Style="{StaticResource Card}" Margin="0,0,0,10" Padding="18,14">
@@ -722,12 +948,20 @@ function Write-YsyLog([string]$text) {
         <TextBlock x:Name="ToastText" Foreground="#000000" FontWeight="SemiBold" MaxWidth="500" TextTrimming="CharacterEllipsis"/>
       </Border>
 
-      <Border x:Name="Splash" Grid.ColumnSpan="2" CornerRadius="20" Background="#000000">
+      <Border x:Name="Splash" Grid.ColumnSpan="2" CornerRadius="20" RenderTransformOrigin="0.5,0.5">
+        <Border.Background>
+          <RadialGradientBrush>
+            <GradientStop Color="#0C0C0C" Offset="0"/>
+            <GradientStop Color="#000000" Offset="1"/>
+          </RadialGradientBrush>
+        </Border.Background>
+        <Border.RenderTransform><ScaleTransform/></Border.RenderTransform>
         <Grid>
-          <Ellipse x:Name="SplashHalo" Width="560" Height="560" HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0" IsHitTestVisible="False">
+          <Ellipse x:Name="SplashHalo" Width="620" Height="620" HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0" IsHitTestVisible="False">
             <Ellipse.Fill>
               <RadialGradientBrush>
-                <GradientStop Color="#12FFFFFF" Offset="0"/>
+                <GradientStop Color="#0FFFFFFF" Offset="0"/>
+                <GradientStop Color="#04FFFFFF" Offset="0.45"/>
                 <GradientStop Color="#00FFFFFF" Offset="1"/>
               </RadialGradientBrush>
             </Ellipse.Fill>
@@ -735,14 +969,14 @@ function Write-YsyLog([string]$text) {
 
           <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Width="420">
             <Grid Width="158" Height="158" HorizontalAlignment="Center" Margin="0,0,0,22">
-              <Ellipse Width="158" Height="158" Stroke="#151515" StrokeThickness="1"/>
-              <Ellipse x:Name="SplashRing1" Width="158" Height="158" Stroke="#3C3C3C" StrokeThickness="1" StrokeDashArray="2 11" RenderTransformOrigin="0.5,0.5">
+              <Ellipse Width="158" Height="158" Stroke="#111111" StrokeThickness="1"/>
+              <Ellipse x:Name="SplashRing1" Width="158" Height="158" Stroke="#3C3C3C" StrokeThickness="1" StrokeDashArray="2 11" RenderTransformOrigin="0.5,0.5" Opacity="0.9">
                 <Ellipse.RenderTransform><RotateTransform/></Ellipse.RenderTransform>
               </Ellipse>
-              <Ellipse x:Name="SplashRing2" Width="128" Height="128" Stroke="#242424" StrokeThickness="1" StrokeDashArray="46 12 8 12" RenderTransformOrigin="0.5,0.5">
+              <Ellipse x:Name="SplashRing2" Width="128" Height="128" Stroke="#202020" StrokeThickness="1" StrokeDashArray="46 12 8 12" RenderTransformOrigin="0.5,0.5">
                 <Ellipse.RenderTransform><RotateTransform/></Ellipse.RenderTransform>
               </Ellipse>
-              <Ellipse Width="96" Height="96" Fill="#0A0A0A" Stroke="#1C1C1C" StrokeThickness="1"/>
+              <Ellipse Width="96" Height="96" Fill="#0A0A0A" Stroke="#1A1A1A" StrokeThickness="1"/>
               <Image x:Name="SplashImage" Width="80" Height="80" Opacity="0" RenderTransformOrigin="0.5,0.5" RenderOptions.BitmapScalingMode="HighQuality">
                 <Image.RenderTransform><ScaleTransform/></Image.RenderTransform>
               </Image>
@@ -750,25 +984,42 @@ function Write-YsyLog([string]$text) {
 
             <TextBlock x:Name="SplashLogo" FontSize="32" FontWeight="Bold" Opacity="0" HorizontalAlignment="Center">
               <TextBlock.RenderTransform><TranslateTransform/></TextBlock.RenderTransform>
-              <Run Text="Ysy" Foreground="#FFFFFF"/><Run Text=".security" Foreground="#6E6E6E"/>
+              <TextBlock.Effect><DropShadowEffect Color="#FFFFFF" BlurRadius="18" ShadowDepth="0" Opacity="0.28"/></TextBlock.Effect>
+              <Run Text="Ysy" Foreground="#FFFFFF"/><Run Text=".security" Foreground="#5E5E5E"/>
             </TextBlock>
             <TextBlock x:Name="SplashSub" Text="minimal endpoint guard" FontSize="11" Foreground="#6E6E6E" Opacity="0" HorizontalAlignment="Center" Margin="0,7,0,0">
               <TextBlock.RenderTransform><TranslateTransform/></TextBlock.RenderTransform>
             </TextBlock>
 
-            <Rectangle x:Name="SplashLine" Width="0" Height="1" Fill="#2A2A2A" HorizontalAlignment="Center" Margin="0,20,0,0"/>
+            <Rectangle x:Name="SplashLine" Width="0" Height="1" HorizontalAlignment="Center" Margin="0,20,0,0">
+              <Rectangle.Fill>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                  <GradientStop Color="#00FFFFFF" Offset="0"/>
+                  <GradientStop Color="#3A3A3A" Offset="0.5"/>
+                  <GradientStop Color="#00FFFFFF" Offset="1"/>
+                </LinearGradientBrush>
+              </Rectangle.Fill>
+            </Rectangle>
 
-            <Border Height="2" Width="340" Background="#131313" CornerRadius="1" HorizontalAlignment="Center" Margin="0,22,0,0" ClipToBounds="True">
-              <Rectangle x:Name="SplashBar" Width="0" Height="2" HorizontalAlignment="Left" Fill="#FFFFFF"/>
+            <Border Height="2" Width="340" Background="#111111" CornerRadius="1" HorizontalAlignment="Center" Margin="0,22,0,0" ClipToBounds="True">
+              <Rectangle x:Name="SplashBar" Width="0" Height="2" HorizontalAlignment="Left">
+                <Rectangle.Fill>
+                  <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                    <GradientStop Color="#FFFFFF" Offset="0"/>
+                    <GradientStop Color="#BDBDBD" Offset="1"/>
+                  </LinearGradientBrush>
+                </Rectangle.Fill>
+                <Rectangle.Effect><DropShadowEffect Color="#FFFFFF" BlurRadius="8" ShadowDepth="0" Opacity="0.55"/></Rectangle.Effect>
+              </Rectangle>
             </Border>
             <Grid Width="340" Margin="0,8,0,0">
-              <TextBlock x:Name="SplashPhase" Text="iniciando" FontSize="10" Foreground="#8A8A8A" HorizontalAlignment="Left"/>
-              <TextBlock x:Name="SplashPct" Text="0%" FontSize="10" Foreground="#5A5A5A" HorizontalAlignment="Right"/>
+              <TextBlock x:Name="SplashPhase" Text="iniciando" FontSize="9" Foreground="#8A8A8A" HorizontalAlignment="Left"/>
+              <TextBlock x:Name="SplashPct" Text="0%" FontSize="9" Foreground="#5A5A5A" HorizontalAlignment="Right"/>
             </Grid>
 
             <StackPanel x:Name="SplashLog" Width="340" Margin="0,18,0,0"/>
 
-            <TextBlock x:Name="SplashVersion" Text="v1.4 · wpf · powershell 5.1" FontSize="9" Foreground="#3A3A3A" HorizontalAlignment="Center" Margin="0,22,0,0" Opacity="0"/>
+            <TextBlock x:Name="SplashVersion" Text="v1.5 · wpf · powershell 5.1" FontSize="9" Foreground="#3A3A3A" HorizontalAlignment="Center" Margin="0,22,0,0" Opacity="0"/>
           </StackPanel>
         </Grid>
       </Border>
@@ -785,7 +1036,7 @@ $refs = @{}
 foreach ($n in 'Fx','Spot','Side','Hero','Card1','Card2','Card3','SideLogo','SplashImage','SplashRing1','SplashRing2','SplashHalo','SplashBar','SplashPct','SplashPhase','SplashLog','SplashVersion','Radar','ScanPct','Toast','ToastText','NavIndicator','Root','Splash','SplashLogo','SplashSub','SplashLine','OrbZone','BtnMin','BtnClose','NavHome','NavProcesses','NavStartup','NavNetwork','NavCleanup','NavSystem','NavSettings','NavQuarantine','NavLogs','PageHome','PageProcesses','PageStartup','PageNetwork','PageCleanup','PageSystem','PageSettings','PageQuarantine','PageLogs',
               'DefenderText','Orb','ScanRing','OrbIcon','StatusText','StatusSub','BtnQuick','BtnFull','BtnStop',
               'ChkRealtime','ChkProcess','ChkSchedule','ChkParticles','ScanPanel','ScanBar','ScanFile','StatFiles','StatThreats','StatQuarantine','QuarList','BtnRestore','BtnDelete','LogBox',
-              'ProcList','BtnKillProcess','BtnRefreshProcesses','StartupList','BtnRefreshStartup','BtnRemoveStartup','NetList','BtnRefreshNetwork','Wave1','Wave2','CleanupList','CleanupTotal','BtnCleanup','BtnRefreshCleanup','FolderList','BtnAddFolder','BtnRemoveFolder','CpuLine','RamLine','DiskLine','CpuVal','RamVal','DiskVal','GraphCanvas','CpuArea','RamArea','DiskArea','CpuDot','RamDot','DiskDot','GraphCursor','GraphHover') {
+              'ProcList','BtnKillProcess','BtnRefreshProcesses','StartupList','BtnRefreshStartup','BtnRemoveStartup','NetList','BtnRefreshNetwork','Wave1','Wave2','CleanupList','CleanupTotal','BtnCleanup','BtnRefreshCleanup','FolderList','BtnAddFolder','BtnRemoveFolder','PwdQuarantine','BtnSavePassword','CpuLine','RamLine','DiskLine','CpuVal','RamVal','DiskVal','GraphCanvas','CpuArea','RamArea','DiskArea','CpuDot','RamDot','DiskDot','GraphCursor','GraphHover') {
   $refs[$n] = $window.FindName($n)
 }
 
@@ -798,7 +1049,11 @@ $refs.Root.Add_MouseLeftButtonDown({
   }
 })
 
-$refs.BtnClose.Add_Click({ $window.Close() })
+$refs.BtnClose.Add_Click({
+  # fechamento pedido: o watchdog recebe a ordem de parar antes da porta fechar
+  Stop-YsyWatchdog
+  $window.Close()
+})
 $refs.BtnMin.Add_Click({ $window.WindowState = 'Minimized' })
 
 # esc minimiza — a janela não tem barra de título
@@ -1550,6 +1805,10 @@ function End-Splash {
   $fade = New-Object System.Windows.Media.Animation.DoubleAnimation 1, 0, ([TimeSpan]::FromSeconds(0.45))
   $fade.EasingFunction = $ease
   $refs.Splash.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fade)
+  $zoom = New-Object System.Windows.Media.Animation.DoubleAnimation 1, 1.02, ([TimeSpan]::FromSeconds(0.45))
+  $zoom.EasingFunction = $ease
+  $refs.Splash.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $zoom)
+  $refs.Splash.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $zoom)
   Invoke-Later 470 { $refs.Splash.Visibility = 'Collapsed' }
 
   $items = @(
@@ -1572,6 +1831,17 @@ function End-Splash {
     $t.EasingFunction = $te
     $el.RenderTransform.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $t)
   }
+
+  # menu entra item a item, depois da cascata do painel
+  $navOrder = @($refs.NavHome, $refs.NavProcesses, $refs.NavStartup, $refs.NavNetwork, $refs.NavCleanup, $refs.NavSystem, $refs.NavSettings, $refs.NavQuarantine, $refs.NavLogs)
+  for ($i = 0; $i -lt $navOrder.Count; $i++) {
+    $el = $navOrder[$i]
+    if (-not $el) { continue }
+    $nf = New-Object System.Windows.Media.Animation.DoubleAnimation 0, 1, ([TimeSpan]::FromSeconds(0.4))
+    $nf.BeginTime = [TimeSpan]::FromMilliseconds(120 + $i * 42)
+    $nf.EasingFunction = $te
+    $el.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $nf)
+  }
   if ($script:DefenderLine) { $refs.DefenderText.Text = $script:DefenderLine }
 }
 
@@ -1589,8 +1859,19 @@ function Start-Boot {
   if ($script:Config.particles) { try { New-Particles } catch {} }
   try { Update-QuarantineList } catch {}
 
-  # halo
-  $halo = New-Object System.Windows.Media.Animation.DoubleAnimation 0, 1, ([TimeSpan]::FromSeconds(0.9))
+  # proteção entra em cena junto com a interface
+  try { Install-YsyContextMenu } catch {}
+  try { Update-YsySignatures } catch {}
+  try { Start-YsyWatchdog } catch {}
+  try { Register-YsySecurityCenter } catch {}
+  if ($script:Config.protect_running -and -not $refs.ChkRealtime.IsChecked) {
+    try { $refs.ChkRealtime.IsChecked = $true } catch {}
+  }
+
+  # halo: entra e fica respirando devagar
+  $halo = New-Object System.Windows.Media.Animation.DoubleAnimation 0, 1, ([TimeSpan]::FromSeconds(1.6))
+  $halo.AutoReverse = $true
+  $halo.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::Forever
   $refs.SplashHalo.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $halo)
 
   # anéis girando
@@ -1744,10 +2025,11 @@ function Show-Page([string]$name) {
   }
   # indicador desliza até o item (40 de altura + 4 de margem)
   $index = @{ PageHome = 0; PageProcesses = 1; PageStartup = 2; PageNetwork = 3; PageCleanup = 4; PageSystem = 5; PageSettings = 6; PageQuarantine = 7; PageLogs = 8 }[$name]
-  $ease = New-Object System.Windows.Media.Animation.CubicEase
+  $ease = New-Object System.Windows.Media.Animation.QuinticEase
+  $ease.EasingMode = 'EaseOut'
   $slide = New-Object System.Windows.Media.Animation.DoubleAnimation
   $slide.To = $index * 44
-  $slide.Duration = [System.Windows.Duration][TimeSpan]::FromSeconds(0.35)
+  $slide.Duration = [System.Windows.Duration][TimeSpan]::FromSeconds(0.45)
   $slide.EasingFunction = $ease
   $refs.NavIndicator.RenderTransform.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $slide)
   # página entra com fade + subida
@@ -1996,6 +2278,19 @@ $script:ScanWorker = {
     }
   }
 
+  # varredura completa inclui rootkits e setor de boot
+  if ($shared.Mode -eq 'full') {
+    try {
+      . (Join-Path $shared.Root 'Ysy.Rootkit.ps1')
+      foreach ($r in @(Invoke-YsyRootkitCheck -StateDir (Join-Path $env:LOCALAPPDATA 'Ysy'))) {
+        if ($r.Severity -eq 'info') { $q.Enqueue(@{ Kind='Log'; Text=('deep: ' + $r.Detail) }); continue }
+        $threats++
+        if ($sevRank[$r.Severity] -gt $maxRank) { $maxRank = $sevRank[$r.Severity]; $maxSev = $r.Severity }
+        $q.Enqueue(@{ Kind='Finding'; Path=$r.Path; Severity=$r.Severity; Threat=$r.Kind; Detail=$r.Detail })
+      }
+    } catch {}
+  }
+
   $q.Enqueue(@{ Kind='Done'; Count=$count; Threats=$threats; MaxSeverity=$maxSev; Mode=$shared.Mode })
 }
 
@@ -2049,68 +2344,234 @@ $script:RTWorker = {
   param($shared)
   $q = $shared.Queue
   $seen = @{}
-  $start = (Get-Date).AddSeconds(-5)
+  $sigCache = @{}
 
   # mesmo motor de veredito da varredura, para não acusar o que não é
   try { . (Join-Path $shared.Root 'Ysy.Detect.ps1') } catch { }
 
+  function Read-HeadRT([string]$p, [int]$limit) {
+    try {
+      $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+      try {
+        $buf = New-Object byte[] $limit
+        $n = $fs.Read($buf, 0, $limit)
+        if ($n -le 0) { return '' }
+        return [System.Text.Encoding]::UTF8.GetString($buf, 0, $n)
+      } finally { $fs.Dispose() }
+    } catch { return '' }
+  }
+
+  function Get-EntropyRT([string]$p, [int]$limit) {
+    try {
+      $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+      try {
+        $buf = New-Object byte[] $limit
+        $n = $fs.Read($buf, 0, $limit)
+        if ($n -le 0) { return 0 }
+        $c = New-Object int[] 256
+        for ($i = 0; $i -lt $n; $i++) { $c[$buf[$i]]++ }
+        $e = 0.0
+        for ($i = 0; $i -lt 256; $i++) { if ($c[$i] -gt 0) { $pp = $c[$i] / $n; $e -= $pp * [math]::Log($pp, 2) } }
+        return [math]::Round($e, 2)
+      } finally { $fs.Dispose() }
+    } catch { return 0 }
+  }
+
+  function Get-SigStatus([string]$p) {
+    if ($sigCache.ContainsKey($p)) { return $sigCache[$p] }
+    $s = ''
+    try { $s = [string](Get-AuthenticodeSignature -LiteralPath $p -ErrorAction Stop).Status } catch { $s = '' }
+    $sigCache[$p] = $s
+    return $s
+  }
+
+  function Test-NewFile([string]$p) {
+    if (-not $p) { return }
+    $fi = $null
+    try { $fi = Get-Item -LiteralPath $p -Force -ErrorAction Stop } catch { return }
+    if ($fi.PSIsContainer) { return }
+    if ($fi.Length -gt $shared.MaxBytes) { return }
+    if ($p.StartsWith($rootLong, [System.StringComparison]::OrdinalIgnoreCase)) { return }
+    if ($qLong -and $p.StartsWith($qLong, [System.StringComparison]::OrdinalIgnoreCase)) { return }
+    $stamp = $fi.LastWriteTimeUtc.Ticks
+    if ($seen.ContainsKey($p) -and $seen[$p] -eq $stamp) { return }
+    $seen[$p] = $stamp
+    try {
+      $h = (Get-FileHash -LiteralPath $p -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
+      if ($shared.Hashes.ContainsKey($h)) {
+        $id = [guid]::NewGuid().ToString('N')
+        $dest = Join-Path $shared.Quarantine ($id + '.q')
+        Move-Item -LiteralPath $p -Destination $dest -Force -ErrorAction Stop
+        @{ id = $id; original = $p; threat = $shared.Hashes[$h]; date = (Get-Date).ToString('s') } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $shared.Quarantine ($id + '.json'))
+        $q.Enqueue(@{ Kind='Quarantined'; Path=$p; Severity='critical'; Threat=$shared.Hashes[$h]; Detail='arquivo novo com hash conhecido'; RT=$true })
+        return
+      }
+
+      $ext = ''
+      try { $ext = [System.IO.Path]::GetExtension($fi.Name).ToLower() } catch {}
+      $head = ''
+      $entropy = 0
+      $sigStatus = ''
+      if ($ext -match '^\.(ps1|vbs|vbe|bat|cmd|js|jse|wsf|hta|py|sh|psm1|psd1)$' -and $fi.Length -lt 2MB) { $head = Read-HeadRT $p 65536 }
+      if ($ext -match '^\.(exe|dll|scr|sys|ocx)$' -and $fi.Length -gt 8192) {
+        $entropy = Get-EntropyRT $p 32768
+        if ($entropy -ge 7.2) { $sigStatus = Get-SigStatus $p }
+      }
+
+      $v = Get-YsyVerdict -Path $p -Name $fi.Name -Length $fi.Length -Head $head -Entropy $entropy -SignatureStatus $sigStatus
+      if ($v.Severity -ne 'safe') {
+        $q.Enqueue(@{ Kind='Finding'; Path=$p; Severity=$v.Severity; Threat=$v.Label; Detail=('score {0} — {1}' -f $v.Score, $v.Reasons); RT=$true })
+      }
+    } catch {}
+  }
+
+  # watcher em C#: eventos em thread do pool (sem message pump) e caminho longo
+  # normalizado - o binding do PowerShell sobre o FileSystemWatcher perde eventos.
+  $mw = $null
+  try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class YsyPath {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern uint GetLongPathName(string shortPath, StringBuilder longPath, uint size);
+
+  public static string Long(string p) {
+    try {
+      var sb = new StringBuilder(1024);
+      uint n = GetLongPathName(p, sb, (uint)sb.Capacity);
+      if (n > 0 && n < sb.Capacity) return sb.ToString();
+    } catch { }
+    return p;
+  }
+}
+
+public sealed class YsyMultiWatcher : IDisposable {
+  private readonly ConcurrentQueue<string> _q = new ConcurrentQueue<string>();
+  private readonly List<FileSystemWatcher> _ws = new List<FileSystemWatcher>();
+
+  public YsyMultiWatcher(IEnumerable<string> dirs) {
+    foreach (var d in dirs) {
+      try {
+        if (!Directory.Exists(d)) continue;
+        var w = new FileSystemWatcher(YsyPath.Long(d));
+        w.IncludeSubdirectories = true;
+        w.InternalBufferSize = 65536;
+        w.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.DirectoryName;
+        w.Created += OnEvent;
+        w.Changed += OnEvent;
+        w.Renamed += OnRenamed;
+        w.EnableRaisingEvents = true;
+        _ws.Add(w);
+      } catch { }
+    }
+  }
+  private void OnEvent(object s, FileSystemEventArgs e) { _q.Enqueue(e.FullPath); }
+  private void OnRenamed(object s, RenamedEventArgs e) { _q.Enqueue(e.FullPath); }
+  public int Count { get { return _ws.Count; } }
+  public string TryDequeue() { string p; return _q.TryDequeue(out p) ? p : null; }
+  public void Dispose() { foreach (var w in _ws) { try { w.EnableRaisingEvents = false; w.Dispose(); } catch { } } _ws.Clear(); }
+}
+'@
+  } catch {}
+  try { $mw = [YsyMultiWatcher]::new([string[]]$shared.Dirs) } catch { $mw = $null }
+  $qLong = [YsyPath]::Long([string]$shared.Quarantine)
+  $rootLong = [YsyPath]::Long([string]$shared.Root)
+  if ($mw) { $q.Enqueue(@{ Kind='Log'; Text=('rt: {0} watcher(s) ativos' -f $mw.Count) }) }
+  else { $q.Enqueue(@{ Kind='Log'; Text='rt: watcher indisponível, caindo na varredura curta' }) }
+
+  # baseline de persistência: o que já existia não é notícia; o que aparece depois é
+  function Get-PersistSnapshot {
+    $snap = @{}
+    foreach ($hive in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+                        'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+                        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+                        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce')) {
+      $k = Get-ItemProperty $hive -ErrorAction SilentlyContinue
+      if ($k) { foreach ($p in $k.PSObject.Properties) { if ($p.Name -notmatch '^PS') { $snap[$hive + '|' + $p.Name] = [string]$p.Value } } }
+    }
+    try { foreach ($t in (Get-ScheduledTask -ErrorAction SilentlyContinue)) { $snap['task|' + $t.TaskPath + $t.TaskName] = 'scheduled' } } catch {}
+    return $snap
+  }
+
+  $persist = Get-PersistSnapshot
+  $lastProc = Get-Date
+  $lastPersist = Get-Date
+  $procCache = @{}
+
+  $curto = (Get-Date).AddSeconds(-2)
   while ($shared.RT) {
-    foreach ($d in $shared.Dirs) {
-      if (-not (Test-Path $d)) { continue }
-      $found = @()
-      try { $found = @(Get-ChildItem $d -File -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $start -and -not $seen.ContainsKey($_.FullName) }) } catch { $found = @() }
-      foreach ($f in $found) {
-        $p = $f.FullName
-        $seen[$p] = $true
-        if ($p.StartsWith([string]$shared.Root, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+    $evento = $false
+    if ($mw) {
+      $p = $mw.TryDequeue()
+      while ($p) { $evento = $true; Test-NewFile $p; $p = $mw.TryDequeue() }
+    } else {
+      # sem watcher: varredura curta de 1 s como reserva
+      foreach ($d in $shared.Dirs) {
+        if (-not (Test-Path $d)) { continue }
         try {
-          $h = (Get-FileHash -LiteralPath $p -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
-          if ($shared.Hashes.ContainsKey($h)) {
-            $id = [guid]::NewGuid().ToString('N')
-            $dest = Join-Path $shared.Quarantine ($id + '.q')
-            Move-Item -LiteralPath $p -Destination $dest -Force -ErrorAction Stop
-            @{ id = $id; original = $p; threat = $shared.Hashes[$h]; date = (Get-Date).ToString('s') } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $shared.Quarantine ($id + '.json'))
-            $q.Enqueue(@{ Kind='Quarantined'; Path=$p; Severity='critical'; Threat=$shared.Hashes[$h]; Detail='arquivo novo com hash conhecido'; RT=$true })
-            continue
-          }
-
-          $ext = $f.Extension.ToLower()
-          $head = ''
-          $entropy = 0
-          $sigStatus = ''
-          if ($ext -match '^\.(ps1|vbs|vbe|bat|cmd|js|jse|wsf|hta)$' -and $f.Length -lt 2MB) {
-            try {
-              $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-              try { $buf = New-Object byte[] 65536; $n = $fs.Read($buf, 0, 65536); if ($n -gt 0) { $head = [System.Text.Encoding]::UTF8.GetString($buf, 0, $n) } } finally { $fs.Dispose() }
-            } catch { $head = '' }
-          }
-          if ($ext -match '^\.(exe|dll|scr|sys|ocx)$' -and $f.Length -gt 8192) {
-            try {
-              $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-              try {
-                $buf = New-Object byte[] 32768; $n = $fs.Read($buf, 0, 32768)
-                if ($n -gt 0) {
-                  $c = New-Object int[] 256
-                  for ($i = 0; $i -lt $n; $i++) { $c[$buf[$i]]++ }
-                  $e = 0.0
-                  for ($i = 0; $i -lt 256; $i++) { if ($c[$i] -gt 0) { $pp = $c[$i] / $n; $e -= $pp * [math]::Log($pp, 2) } }
-                  $entropy = [math]::Round($e, 2)
-                }
-              } finally { $fs.Dispose() }
-              if ($entropy -ge 7.2) { try { $sigStatus = [string](Get-AuthenticodeSignature -LiteralPath $p -ErrorAction Stop).Status } catch { $sigStatus = '' } }
-            } catch { $entropy = 0 }
-          }
-
-          $v = Get-YsyVerdict -Path $p -Name $f.Name -Length $f.Length -Head $head -Entropy $entropy -SignatureStatus $sigStatus
-          if ($v.Severity -ne 'safe') {
-            $q.Enqueue(@{ Kind='Finding'; Path=$p; Severity=$v.Severity; Threat=$v.Label; Detail=('score {0} — {1}' -f $v.Score, $v.Reasons); RT=$true })
+          foreach ($f in (Get-ChildItem $d -File -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $curto })) {
+            $evento = $true
+            Test-NewFile $f.FullName
           }
         } catch {}
       }
+      $curto = (Get-Date).AddSeconds(-2)
     }
+
+    $now = Get-Date
+
+    # todos os processos passam por hash; os sem assinatura passam pelo veredito
+    if (($now - $lastProc).TotalSeconds -ge 20) {
+      $lastProc = $now
+      $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path })
+      foreach ($proc in $procs) {
+        try {
+          $pp = $proc.Path
+          $key = $pp
+          if ($procCache.ContainsKey($key)) { continue }
+          $procCache[$key] = $true
+          $ph = (Get-FileHash -LiteralPath $pp -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
+          if ($shared.Hashes.ContainsKey($ph)) {
+            $q.Enqueue(@{ Kind='Finding'; Path=$pp; Severity='critical'; Threat=([string]$shared.Hashes[$ph]); Detail='processo em execução com hash conhecido'; RT=$true })
+            continue
+          }
+          $ext = ''
+          try { $ext = [System.IO.Path]::GetExtension($pp).ToLower() } catch {}
+          $sigStatus = ''
+          if ($ext -match '^\.(exe|dll|sys|scr|ocx)$') { $sigStatus = Get-SigStatus $pp }
+          $v = Get-YsyVerdict -Path $pp -Name $proc.Name -Kind 'process' -SignatureStatus $sigStatus
+          if ($v.Severity -in @('high', 'critical')) {
+            $q.Enqueue(@{ Kind='Finding'; Path=$pp; Severity=$v.Severity; Threat=$v.Label; Detail=('processo suspeito · score {0} — {1}' -f $v.Score, $v.Reasons); RT=$true })
+          }
+        } catch {}
+      }
+      if ($procCache.Count -gt 4000) { $procCache.Clear() }
+    }
+
+    # item novo de inicialização ou tarefa agendada nova
+    if (($now - $lastPersist).TotalSeconds -ge 30) {
+      $lastPersist = $now
+      $snap = Get-PersistSnapshot
+      foreach ($k in $snap.Keys) {
+        if (-not $persist.ContainsKey($k)) {
+          $part = $k -split '\|', 2
+          $q.Enqueue(@{ Kind='Finding'; Path=$part[1]; Severity='medium'; Threat='Persistência.Nova'; Detail=('novo item de inicialização em {0}' -f $part[0]); RT=$true })
+        }
+      }
+      $persist = $snap
+    }
+
+    if (-not $evento) { Start-Sleep -Milliseconds 150 }
     if ($seen.Count -gt 20000) { $seen.Clear() }
-    Start-Sleep -Seconds 3
   }
+
+  if ($mw) { try { $mw.Dispose() } catch {} }
   $q.Enqueue(@{ Kind='RTStopped' })
 }
 function Start-YsyRealtime {
@@ -2119,9 +2580,15 @@ function Start-YsyRealtime {
   $hashes = @{}
   foreach ($p in $sig.known_hashes.PSObject.Properties) { $hashes[$p.Name.ToLower()] = $p.Value }
   $u = $env:USERPROFILE
+  $maxMB = 200
+  try { if ($sig.max_file_mb) { $maxMB = [int]$sig.max_file_mb } } catch {}
   $script:RTShared = @{
     RT = $true; Queue = $script:UiQueue; Quarantine = $script:QuarantineDir; Root = $script:AppRoot
-    Dirs = @("$u\Desktop", "$u\Downloads", $env:TEMP); Hashes = $hashes
+    Dirs = @("$u\Desktop", "$u\Downloads", $env:TEMP,
+             "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup",
+             "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup")
+    Hashes = $hashes
+    MaxBytes = ([int64]$maxMB * 1MB)
   }
   $script:RTPS = [powershell]::Create()
   $script:RTPS.AddScript($script:RTWorker).AddArgument($script:RTShared) | Out-Null
@@ -2133,8 +2600,14 @@ function Stop-YsyRealtime {
   if ($script:RTPS) { try { $script:RTPS.Stop() } catch {}; $script:RTPS = $null }
   Write-YsyLog 'proteção em tempo real desativada'
 }
-$refs.ChkRealtime.Add_Checked({ Start-YsyRealtime })
-$refs.ChkRealtime.Add_Unchecked({ Stop-YsyRealtime })
+$refs.ChkRealtime.Add_Checked({
+  Start-YsyRealtime
+  try { $script:Config.protect_running = $true; Save-Config } catch {}
+})
+$refs.ChkRealtime.Add_Unchecked({
+  Stop-YsyRealtime
+  try { $script:Config.protect_running = $false; Save-Config } catch {}
+})
 
 # ------------------------------------------------------------------ agendamento
 if (Get-ScheduledTask -TaskName 'Ysy.Security Daily Scan' -ErrorAction SilentlyContinue) { $refs.ChkSchedule.IsChecked = $true }
@@ -2166,6 +2639,7 @@ function Update-QuarantineList {
 $refs.BtnRestore.Add_Click({
   $i = $refs.QuarList.SelectedIndex
   if ($i -lt 0 -or $i -ge $script:QuarantineIndex.Count) { return }
+  if (-not (Confirm-QuarantineAction)) { return }
   $it = $script:QuarantineIndex[$i]
   $qfile = Join-Path $script:QuarantineDir ($it.id + '.q')
   $meta  = Join-Path $script:QuarantineDir ($it.id + '.json')
@@ -2181,6 +2655,7 @@ $refs.BtnRestore.Add_Click({
 $refs.BtnDelete.Add_Click({
   $i = $refs.QuarList.SelectedIndex
   if ($i -lt 0 -or $i -ge $script:QuarantineIndex.Count) { return }
+  if (-not (Confirm-QuarantineAction)) { return }
   $it = $script:QuarantineIndex[$i]
   Remove-Item (Join-Path $script:QuarantineDir ($it.id + '.q')) -Force -ErrorAction SilentlyContinue
   Remove-Item (Join-Path $script:QuarantineDir ($it.id + '.json')) -Force -ErrorAction SilentlyContinue
@@ -2354,6 +2829,21 @@ $refs.BtnRemoveFolder.Add_Click({
   $script:Config.extra_folders = $new
   Save-Config
   Update-FolderList
+})
+$refs.BtnSavePassword.Add_Click({
+  $pwd = $refs.PwdQuarantine.Password
+  if (-not $pwd) {
+    $script:Config.quarantine_password_sha256 = ''
+    Save-Config
+    Write-YsyLog 'senha da quarentena removida'
+    return
+  }
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $digest = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($pwd)) | ForEach-Object { $_.ToString('x2') })
+  $script:Config.quarantine_password_sha256 = $digest
+  Save-Config
+  $refs.PwdQuarantine.Password = ''
+  Write-YsyLog 'senha da quarentena definida'
 })
 $refs.ChkParticles.Add_Checked({ New-Particles })
 $refs.ChkParticles.Add_Unchecked({ foreach ($d in $script:ParticleDots) { [void]$refs.Fx.Children.Remove($d) }; $script:ParticleDots = @() })
@@ -2581,6 +3071,7 @@ $timer.Start()
 $window.Add_Closed({
   if ($script:ScanShared) { $script:ScanShared.Stop = $true }
   if ($script:RTShared) { $script:RTShared.RT = $false }
+  Stop-YsyWatchdog
 })
 
 $window.Add_Loaded({ Start-Boot })
